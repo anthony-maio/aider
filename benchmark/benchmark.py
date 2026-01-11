@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 import datetime
 import json
 import os
@@ -6,89 +6,112 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import time
+import traceback
 from collections import defaultdict
 from json.decoder import JSONDecodeError
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List
+from typing import List, Optional
 
 import git
+import importlib_resources
 import lox
-import matplotlib.pyplot as plt
-import numpy as np
-import openai
 import pandas as pd
 import prompts
 import typer
-from imgcat import imgcat
+from dotenv import load_dotenv
+from plots import plot_refactoring
 from rich.console import Console
 
-from aider import models
-from aider.coders import Coder
+from aider import models, sendchat
+from aider.coders import Coder, base_coder
 from aider.dump import dump  # noqa: F401
 from aider.io import InputOutput
 
 BENCHMARK_DNAME = Path(os.environ.get("AIDER_BENCHMARK_DIR", "tmp.benchmarks"))
 
-EXERCISES_DIR_DEFAULT = "exercism-python"
+EXERCISES_DIR_DEFAULT = "polyglot-benchmark"
 
 app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 
 
-def show_stats(dirnames, graphs):
+load_dotenv(override=True)
+
+
+def find_latest_benchmark_dir():
+    benchmark_dirs = [d for d in BENCHMARK_DNAME.iterdir() if d.is_dir()]
+    if not benchmark_dirs:
+        print("Error: No benchmark directories found under tmp.benchmarks.")
+        sys.exit(1)
+
+    # Get current time and 24 hours ago
+    now = datetime.datetime.now()
+    day_ago = now - datetime.timedelta(days=1)
+
+    # Filter directories by name pattern YYYY-MM-DD-HH-MM-SS--
+    recent_dirs = []
+    for d in benchmark_dirs:
+        try:
+            # Extract datetime from directory name
+            date_str = d.name[:19]  # Takes YYYY-MM-DD-HH-MM-SS
+            dir_date = datetime.datetime.strptime(date_str, "%Y-%m-%d-%H-%M-%S")
+            if dir_date >= day_ago:
+                recent_dirs.append(d)
+        except ValueError:
+            # Skip directories that don't match the expected format
+            continue
+
+    if not recent_dirs:
+        print("Error: No benchmark directories found from the last 24 hours.")
+        sys.exit(1)
+
+    # Find directory with most recently modified .md file
+    latest_dir = None
+    latest_time = 0
+
+    for d in recent_dirs:
+        # Look for .md files in subdirectories
+        for md_file in d.glob("*/exercises/practice/*/.*.md"):
+            if md_file.is_file():
+                mtime = md_file.stat().st_mtime
+                if mtime > latest_time:
+                    latest_time = mtime
+                    latest_dir = d
+
+    if not latest_dir:
+        print("Error: No .md files found in recent benchmark directories.")
+        sys.exit(1)
+
+    print(f"Using the most recently updated benchmark directory: {latest_dir.name}")
+    return latest_dir
+
+
+def show_stats(dirnames, graphs, stats_languages=None):
     raw_rows = []
     for dirname in dirnames:
-        row = summarize_results(dirname)
+        row = summarize_results(dirname, stats_languages)
         raw_rows.append(row)
 
     # return
 
-    repeats = []
     seen = dict()
     rows = []
     for row in raw_rows:
         if not row:
             continue
 
-        if row.model == "gpt-3.5-turbo":
-            row.model = "gpt-3.5-turbo-0613"
+        if row.completed_tests != row.total_tests:
+            print(
+                f"Warning: {row.dir_name} is incomplete: {row.completed_tests} of {row.total_tests}"
+            )
 
-        if row.model == "gpt-4":
-            row.model = "gpt-4-0613"
+        try:
+            kind = (row.model, row.edit_format)
+        except AttributeError:
+            return
 
-        if row.edit_format == "diff-func-string":
-            row.edit_format = "diff-func"
-
-        if (
-            row.model == "gpt-3.5-turbo-0613"
-            and row.edit_format == "whole"
-            and "repeat" not in row.dir_name
-        ):
-            # remember this row, so we can update it with the repeat_avg
-            repeat_row = len(rows)
-
-        # gpt35 = "gpt-3.5-turbo"
-        # gpt4 = "gpt-4"
-        # if row.model.startswith(gpt35):
-        #    row.model = gpt35 + "\n" + row.model[len(gpt35) :]
-        # elif row.model.startswith(gpt4):
-        #    row.model = gpt4 + "\n" + row.model[len(gpt4) :]
-
-        if "folk" in row.dir_name:
-            row.edit_format += "folk"
-
-        # if row.model == "gpt-4-0613":
-        #    row.model += "\n(8k context window is\ntoo small for benchmark)"
-
-        if row.completed_tests < 89:
-            print(f"Warning: {row.dir_name} is incomplete: {row.completed_tests}")
-
-        # if "repeat" in row.dir_name:
-        #    repeats.append(vars(row))
-        #    continue
-
-        kind = (row.model, row.edit_format)
         if kind in seen:
             dump(row.dir_name)
             dump(seen[kind])
@@ -97,27 +120,7 @@ def show_stats(dirnames, graphs):
         seen[kind] = row.dir_name
         rows.append(vars(row))
 
-    if repeats:
-        dump(repeats)
-        extra = rows[repeat_row]
-        dump(extra)
-        repeats.append(extra)
-        repeats = pd.DataFrame.from_records(repeats)
-        repeat_max = repeats["pass_rate_2"].max()
-        repeat_min = repeats["pass_rate_2"].min()
-        repeat_avg = repeats["pass_rate_2"].mean()
-
-        repeat_lo = repeat_avg - repeat_min
-        repeat_hi = repeat_max - repeat_avg
-
-        dump(repeat_max)
-        dump(repeat_min)
-        dump(repeat_avg)
-
-        # use the average in the main bar
-        rows[repeat_row]["pass_rate_2"] = repeat_avg
-    else:
-        repeat_hi = repeat_lo = repeat_avg = None  # noqa: F841
+    repeat_hi = repeat_lo = repeat_avg = None  # noqa: F841
 
     df = pd.DataFrame.from_records(rows)
     # df.sort_values(by=["model", "edit_format"], inplace=True)
@@ -126,393 +129,8 @@ def show_stats(dirnames, graphs):
     if graphs:
         # plot_timing(df)
         # plot_outcomes(df, repeats, repeat_hi, repeat_lo, repeat_avg)
-        plot_outcomes_claude(df)
-        # plot_refactoring(df)
-
-
-def plot_timing(df):
-    """plot a graph showing the average duration of each (model, edit_format)"""
-    plt.rcParams["hatch.linewidth"] = 0.5
-    plt.rcParams["hatch.color"] = "#444444"
-
-    from matplotlib import rc
-
-    rc("font", **{"family": "sans-serif", "sans-serif": ["Helvetica"], "size": 10})
-
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.grid(axis="y", zorder=0, lw=0.2)
-
-    zorder = 1
-    grouped = df.groupby(["model", "edit_format"])["avg_duration"].mean().unstack()
-    num_models, num_formats = grouped.shape
-
-    pos = np.array(range(num_models))
-    width = 0.8 / num_formats
-
-    formats = grouped.columns
-    models = grouped.index
-
-    for i, fmt in enumerate(formats):
-        edge = dict(edgecolor="#ffffff", linewidth=1.5)
-        color = "#b3e6a8" if "diff" in fmt else "#b3d1e6"
-        hatch = "////" if "func" in fmt else ""
-        rects = ax.bar(
-            pos + i * width,
-            grouped[fmt],
-            width * 0.95,
-            label=fmt,
-            color=color,
-            hatch=hatch,
-            zorder=zorder + 1,
-            **edge,
-        )
-        ax.bar_label(rects, padding=4, labels=[f"{v:.1f}s" for v in grouped[fmt]], size=6)
-
-    ax.set_xticks([p + 0.5 * width for p in pos])
-    ax.set_xticklabels(models)
-
-    ax.set_ylabel("Average GPT response time\nper exercise (sec)")
-    ax.set_title("GPT Code Editing Speed\n(time per coding task)")
-    ax.legend(
-        title="Edit Format",
-        loc="upper left",
-    )
-    ax.set_ylim(top=max(grouped.max()) * 1.1)  # Set y-axis limit to 10% more than the max value
-
-    plt.tight_layout()
-    plt.savefig("tmp_timing.svg")
-    imgcat(fig)
-
-
-def plot_outcomes(df, repeats, repeat_hi, repeat_lo, repeat_avg):
-    tries = [df.groupby(["model", "edit_format"])["pass_rate_2"].mean()]
-    if True:
-        tries += [df.groupby(["model", "edit_format"])["pass_rate_1"].mean()]
-
-    plt.rcParams["hatch.linewidth"] = 0.5
-    plt.rcParams["hatch.color"] = "#444444"
-
-    from matplotlib import rc
-
-    rc("font", **{"family": "sans-serif", "sans-serif": ["Helvetica"], "size": 10})
-
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.grid(axis="y", zorder=0, lw=0.2)
-
-    zorder = 1
-    for grouped in tries:
-        zorder += 1
-        df = grouped.unstack()
-        num_models, num_formats = df.shape
-
-        pos = np.array(range(num_models))
-        width = 0.8 / num_formats
-
-        formats = df.columns
-        models = df.index
-
-        for i, fmt in enumerate(formats):
-            if zorder > 1:
-                edge = dict(
-                    edgecolor="#ffffff",
-                    linewidth=1.5,
-                )
-            else:
-                edge = dict()
-            if zorder == 2:
-                edge["label"] = fmt
-
-            color = "#b3e6a8" if "diff" in fmt else "#b3d1e6"
-            hatch = "////" if "func" in fmt else ""
-            rects = ax.bar(
-                pos + i * width,
-                df[fmt],
-                width * 0.95,
-                color=color,
-                hatch=hatch,
-                zorder=zorder,
-                **edge,
-            )
-            if zorder == 2:
-                ax.bar_label(rects, padding=4, labels=[f"{v:.0f}%" for v in df[fmt]], size=6)
-
-    if len(repeats):
-        ax.errorbar(
-            1.4,
-            repeat_avg,
-            yerr=[[repeat_lo], [repeat_hi]],
-            fmt="none",
-            zorder=5,
-            capsize=2.5,
-            elinewidth=1,
-            markeredgewidth=1,
-        )
-
-    ax.set_xticks([p + 0.5 * width for p in pos])
-    model_labels = []
-    for model in models:
-        pieces = model.split("-")
-        ml = "-".join(pieces[:2]) + "-\n" + "-".join(pieces[2:])
-        model_labels.append(ml)
-
-    ax.set_xticklabels(model_labels)
-
-    top = 95
-    ax.annotate(
-        "First attempt,\nbased on\nnatural language\ninstructions",
-        xy=(2.20, 41),
-        xytext=(2, top),
-        horizontalalignment="center",
-        verticalalignment="top",
-        arrowprops={"arrowstyle": "->", "connectionstyle": "arc3,rad=0.3"},
-    )
-    ax.annotate(
-        "Second attempt,\nincluding unit test\nerror output",
-        xy=(2.55, 56),
-        xytext=(3.5, top),
-        horizontalalignment="center",
-        verticalalignment="top",
-        arrowprops={"arrowstyle": "->", "connectionstyle": "arc3,rad=0.3"},
-    )
-
-    ax.set_ylabel("Percent of exercises completed successfully")
-    # ax.set_xlabel("Model")
-    ax.set_title("GPT Code Editing Skill\n(percent coding tasks correct)")
-    ax.legend(
-        title="Edit Format",
-        loc="upper left",
-        # bbox_to_anchor=(0.95, 0.95),
-    )
-    ax.set_ylim(top=100)
-
-    plt.tight_layout()
-    plt.savefig("tmp.svg")
-    imgcat(fig)
-
-    # df.to_csv("tmp.benchmarks.csv")
-
-
-def plot_outcomes_claude(df):
-    print(df)
-
-    # Fix wrong column label
-    df["model"] = df["model"].replace("gpt-4-0314", "gpt-4-0613")
-
-    tries = [
-        df[["model", "pass_rate_2"]],
-        df[["model", "pass_rate_1"]],
-    ]
-
-    plt.rcParams["hatch.linewidth"] = 0.5
-    plt.rcParams["hatch.color"] = "#444444"
-
-    from matplotlib import rc
-
-    rc("font", **{"family": "sans-serif", "sans-serif": ["Helvetica"], "size": 10})
-
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.grid(axis="y", zorder=0, lw=0.2)
-
-    zorder = 1
-    for df in tries:
-        zorder += 1
-        print(df)
-
-        num_models, _ = df.shape
-        num_formats = 1
-
-        pos = np.array(range(num_models))
-        width = 0.6 / num_formats
-
-        if zorder > 1:
-            edge = dict(
-                edgecolor="#ffffff",
-                linewidth=1.5,
-            )
-        else:
-            edge = dict()
-        if zorder == 2:
-            edge["label"] = "??"
-
-        color = [
-            "#b3e6a8",
-            "#b3e6a8",
-            "#b3e6a8",
-            "#b3e6a8",
-            "#b3d1e6",
-            "#b3d1e6",
-            "#b3d1e6",
-            "#e6b3b3",
-            "#d1b3e6",
-        ]
-        hatch = [
-            "",
-            "",
-            "",
-            "",
-            "////",
-            "////",
-            "////",
-            "",
-            "////",
-        ]
-        hatch = [
-            "////",
-            "////",
-            "////",
-            "////",
-            "",
-            "",
-            "",
-            "////",
-            "",
-        ]
-        rects = ax.bar(
-            pos + 0.5 * width,
-            df.iloc[:, 1],
-            width * 0.95,
-            color=color,
-            hatch=hatch,
-            zorder=zorder,
-            **edge,
-        )
-        if zorder == 2:
-            ax.bar_label(rects, padding=4, labels=[f"{v:.0f}%" for v in df.iloc[:, 1]], size=6)
-
-    ax.set_xticks([p + 0.5 * width for p in pos])
-    model_labels = []
-    for model in df.iloc[:, 0]:
-        pieces = model.split("-")
-        N = 3
-        ml = "-".join(pieces[:N])
-        if pieces[N:]:
-            ml += "-\n" + "-".join(pieces[N:])
-        model_labels.append(ml)
-
-    ax.set_xticklabels(model_labels, rotation=60)
-
-    top = 95
-    ax.annotate(
-        "First attempt,\nbased on\nnatural language\ninstructions",
-        xy=(2.0, 41),
-        xytext=(1.75, top),
-        horizontalalignment="center",
-        verticalalignment="top",
-        arrowprops={"arrowstyle": "->", "connectionstyle": "arc3,rad=0.3"},
-    )
-    ax.annotate(
-        "Second attempt,\nincluding unit test\nerror output",
-        xy=(2.55, 56),
-        xytext=(3.9, top),
-        horizontalalignment="center",
-        verticalalignment="top",
-        arrowprops={"arrowstyle": "->", "connectionstyle": "arc3,rad=0.3"},
-    )
-
-    ax.set_ylabel("Percent of exercises completed successfully")
-    # ax.set_xlabel("Model")
-    ax.set_title("Code Editing Skill")
-    # ax.legend(
-    #    title="Model family",
-    #    loc="upper left",
-    # )
-    ax.set_ylim(top=100)
-
-    plt.tight_layout()
-    plt.savefig("tmp.svg")
-    imgcat(fig)
-
-    # df.to_csv("tmp.benchmarks.csv")
-
-
-def plot_refactoring(df):
-    tries = [df.groupby(["model", "edit_format"])["pass_rate_1"].mean()]
-
-    plt.rcParams["hatch.linewidth"] = 0.5
-    plt.rcParams["hatch.color"] = "#444444"
-
-    from matplotlib import rc
-
-    rc("font", **{"family": "sans-serif", "sans-serif": ["Helvetica"], "size": 10})
-
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.grid(axis="y", zorder=0, lw=0.2)
-
-    zorder = 1
-    for grouped in tries:
-        zorder += 1
-        df = grouped.unstack()
-        df.sort_values(by=["model"], ascending=False, inplace=True)
-        num_models, num_formats = df.shape
-
-        pos = np.array(range(num_models))
-        width = 0.8 / num_formats
-
-        formats = df.columns
-        models = df.index
-
-        dump(df)
-        dump(models)
-        dump(formats)
-        for i, fmt in enumerate(formats):
-            hatch = ""
-
-            if fmt == "diff":
-                color = "#b3e6a8"
-                label = "Search/replace blocks"
-            elif fmt == "udiff":
-                color = "#b3d1e6"
-                label = "Unified diffs"
-            elif fmt == "difffolk":
-                label = "Baseline + blind, no hands, $2k tip, etc"
-                color = "#b3e6a8"
-                hatch = "////"
-            elif fmt == "udifffolk":
-                label = "Unified diffs + blind, no hands, $2k tip, etc"
-                color = "#b3d1e6"
-                hatch = "////"
-
-            if zorder > 1:
-                edge = dict(
-                    edgecolor="#ffffff",
-                    linewidth=1.5,
-                )
-            else:
-                edge = dict()
-            if zorder == 2:
-                edge["label"] = label
-
-            rects = ax.bar(
-                pos + i * width,
-                df[fmt],
-                width * 0.95,
-                color=color,
-                hatch=hatch,
-                zorder=zorder,
-                **edge,
-            )
-
-            if zorder == 2:
-                ax.bar_label(rects, padding=4, labels=[f"{v:.0f}%" for v in df[fmt]], size=6)
-
-    ax.set_xticks([p + 0.5 * width for p in pos])
-    ax.set_xticklabels(models)
-
-    ax.set_ylabel("Percent of exercises completed successfully")
-    # ax.set_xlabel("Model")
-    ax.set_title('Refactoring "Laziness" Benchmark\n(percent coding tasks correct)')
-    ax.legend(
-        # title="Edit Format",
-        loc="upper left",
-        # bbox_to_anchor=(0.95, 0.95),
-    )
-    ax.set_ylim(top=100)
-
-    plt.tight_layout()
-    plt.savefig("tmp.svg")
-    imgcat(fig)
-
-    # df.to_csv("tmp.benchmarks.csv")
+        # plot_outcomes_claude(df)
+        plot_refactoring(df)
 
 
 def resolve_dirname(dirname, use_single_prior, make_new):
@@ -542,19 +160,22 @@ def resolve_dirname(dirname, use_single_prior, make_new):
 
 @app.command()
 def main(
-    dirnames: List[str] = typer.Argument(..., help="Directory names"),
+    dirnames: Optional[List[str]] = typer.Argument(None, help="Directory names"),
     graphs: bool = typer.Option(False, "--graphs", help="Generate graphs"),
     model: str = typer.Option("gpt-3.5-turbo", "--model", "-m", help="Model name"),
+    sleep: float = typer.Option(
+        0, "--sleep", help="Sleep seconds between tests when single threaded"
+    ),
+    languages: str = typer.Option(
+        None, "--languages", "-l", help="Only run tests for specific languages (comma separated)"
+    ),
     edit_format: str = typer.Option(None, "--edit-format", "-e", help="Edit format"),
+    editor_model: str = typer.Option(None, "--editor-model", help="Editor model name"),
+    editor_edit_format: str = typer.Option(None, "--editor-edit-format", help="Editor edit format"),
     replay: str = typer.Option(
         None,
         "--replay",
         help="Replay previous .aider.chat.history.md responses from previous benchmark run",
-    ),
-    max_apply_update_errors: int = typer.Option(
-        3,
-        "--max-apply-update-errors",
-        help="Maximum number of apply update errors before stopping the test",
     ),
     keywords: str = typer.Option(
         None, "--keywords", "-k", help="Only run tests that contain keywords (comma sep)"
@@ -563,17 +184,34 @@ def main(
         False, "--clean", "-c", help="Discard the existing testdir and make a clean copy"
     ),
     cont: bool = typer.Option(False, "--cont", help="Continue the (single) matching testdir"),
-    make_new: bool = typer.Option(False, "--new", "-n", help="Make a new dated testdir"),
+    make_new: bool = typer.Option(False, "--new", help="Make a new dated testdir"),
     no_unit_tests: bool = typer.Option(False, "--no-unit-tests", help="Do not run unit tests"),
     no_aider: bool = typer.Option(False, "--no-aider", help="Do not run aider"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     stats_only: bool = typer.Option(
         False, "--stats", "-s", help="Do not run tests, just collect stats on completed tests"
     ),
+    stats_languages: str = typer.Option(
+        None,
+        "--stats-languages",
+        help="Only include stats for specific languages (comma separated)",
+    ),
     diffs_only: bool = typer.Option(False, "--diffs", help="Just diff the provided stats dirs"),
     tries: int = typer.Option(2, "--tries", "-r", help="Number of tries for running tests"),
     threads: int = typer.Option(1, "--threads", "-t", help="Number of threads to run in parallel"),
     num_tests: int = typer.Option(-1, "--num-tests", "-n", help="Number of tests to run"),
+    num_ctx: Optional[int] = typer.Option(
+        None, "--num-ctx", help="Override model context window size"
+    ),
+    read_model_settings: str = typer.Option(
+        None, "--read-model-settings", help="Load aider model settings from YAML file"
+    ),
+    reasoning_effort: Optional[str] = typer.Option(
+        None, "--reasoning-effort", help="Set reasoning effort for models that support it"
+    ),
+    thinking_tokens: Optional[int] = typer.Option(
+        None, "--thinking-tokens", help="Set thinking tokens for models that support it"
+    ),
     exercises_dir: str = typer.Option(
         EXERCISES_DIR_DEFAULT, "--exercises-dir", help="Directory with exercise files"
     ),
@@ -582,6 +220,13 @@ def main(
     commit_hash = repo.head.object.hexsha[:7]
     if repo.is_dirty():
         commit_hash += "-dirty"
+
+    if stats_only and not dirnames:
+        latest_dir = find_latest_benchmark_dir()
+        dirnames = [str(latest_dir)]
+
+    if dirnames is None:
+        dirnames = []
 
     if len(dirnames) > 1 and not (stats_only or diffs_only):
         print("Only provide 1 dirname unless running with --stats or --diffs")
@@ -596,7 +241,7 @@ def main(
         updated_dirnames.append(dirname)
 
     if stats_only:
-        return show_stats(updated_dirnames, graphs)
+        return show_stats(updated_dirnames, graphs, stats_languages)
 
     if diffs_only:
         return show_diffs(updated_dirnames)
@@ -609,8 +254,40 @@ def main(
         return
 
     assert BENCHMARK_DNAME.exists() and BENCHMARK_DNAME.is_dir(), BENCHMARK_DNAME
+
+    def get_exercise_dirs(base_dir, languages=None):
+        """Get all exercise directories for specified languages (or all if none specified)"""
+        base_dir = Path(base_dir)
+
+        # Get available language dirs
+        lang_dirs = [d for d in base_dir.iterdir() if d.is_dir()]
+
+        # Filter to requested languages if specified
+        if languages:
+            requested = set(lang.strip().lower() for lang in languages.split(","))
+            lang_dirs = [d for d in lang_dirs if d.name.lower() in requested]
+            dump(lang_dirs)
+            if not lang_dirs:
+                print(f"No matching language directories found for: {languages}")
+                return []
+
+        # Get all exercise dirs under exercises/practice for each language
+        exercise_dirs = []
+        for lang_dir in lang_dirs:
+            practice_dir = lang_dir / "exercises" / "practice"
+            if practice_dir.exists():
+                exercise_dirs.extend(d for d in practice_dir.iterdir() if d.is_dir())
+
+        return exercise_dirs
+
     original_dname = BENCHMARK_DNAME / exercises_dir
     assert original_dname.exists() and original_dname.is_dir(), original_dname
+
+    exercise_dirs = get_exercise_dirs(original_dname, languages)
+
+    if not exercise_dirs:
+        print("No exercise directories found")
+        return 1
 
     if clean and dirname.exists():
         print("Cleaning up and replacing", dirname)
@@ -629,10 +306,35 @@ def main(
 
     if not dirname.exists():
         print(f"Copying {original_dname} -> {dirname} ...")
-        shutil.copytree(original_dname, dirname)
+        # Only copy the practice subdirs with exercises
+        os.makedirs(dirname, exist_ok=True)
+        for lang_dir in original_dname.iterdir():
+            if not lang_dir.is_dir():
+                continue
+            practice_dir = lang_dir / "exercises" / "practice"
+            if practice_dir.exists():
+                dest_lang_dir = dirname / lang_dir.name / "exercises" / "practice"
+                os.makedirs(dest_lang_dir.parent, exist_ok=True)
+                shutil.copytree(practice_dir, dest_lang_dir)
         print("...done")
 
-    test_dnames = sorted(os.listdir(dirname))
+    test_dnames = sorted(str(d.relative_to(original_dname)) for d in exercise_dirs)
+
+    resource_metadata = importlib_resources.files("aider.resources").joinpath("model-metadata.json")
+    model_metadata_files_loaded = models.register_litellm_models([resource_metadata])
+    dump(model_metadata_files_loaded)
+
+    if read_model_settings:
+        try:
+            files_loaded = models.register_models([read_model_settings])
+            if verbose:
+                if files_loaded:
+                    print(f"Loaded model settings from: {files_loaded[0]}")
+                else:
+                    print(f"No model settings loaded from: {read_model_settings}")
+        except Exception as e:
+            print(f"Error loading model settings: {e}")
+            return 1
 
     if keywords:
         keywords = keywords.split(",")
@@ -642,12 +344,18 @@ def main(
     if num_tests > 0:
         test_dnames = test_dnames[:num_tests]
 
+    # Don't give up when benchmarking
+    LONG_TIMEOUT = 24 * 60 * 60
+    sendchat.RETRY_TIMEOUT = LONG_TIMEOUT
+    base_coder.RETRY_TIMEOUT = LONG_TIMEOUT
+    models.RETRY_TIMEOUT = LONG_TIMEOUT
+
     if threads == 1:
         all_results = []
-        for testname in test_dnames:
+        for test_path in test_dnames:
             results = run_test(
                 original_dname,
-                dirname / testname,
+                dirname / test_path,
                 model,
                 edit_format,
                 tries,
@@ -656,17 +364,24 @@ def main(
                 verbose,
                 commit_hash,
                 replay,
-                max_apply_update_errors,
+                editor_model,
+                editor_edit_format,
+                num_ctx,
+                sleep,
+                reasoning_effort,
+                thinking_tokens,
             )
 
             all_results.append(results)
             summarize_results(dirname)
+            if sleep:
+                time.sleep(sleep)
     else:
         run_test_threaded = lox.thread(threads)(run_test)
-        for testname in test_dnames:
+        for test_path in test_dnames:
             run_test_threaded.scatter(
                 original_dname,
-                dirname / testname,
+                dirname / test_path,
                 model,
                 edit_format,
                 tries,
@@ -675,7 +390,12 @@ def main(
                 verbose,
                 commit_hash,
                 replay,
-                max_apply_update_errors,
+                editor_model,
+                editor_edit_format,
+                num_ctx,
+                sleep,
+                reasoning_effort,
+                thinking_tokens,
             )
         all_results = run_test_threaded.gather(tqdm=True)
 
@@ -724,20 +444,35 @@ def show_diffs(dirnames):
     print("unchanged:", len(unchanged), ",".join(sorted(unchanged)))
 
 
-def load_results(dirname):
+def load_results(dirname, stats_languages=None):
     dirname = Path(dirname)
-    all_results = [json.loads(fname.read_text()) for fname in dirname.glob("*/.aider.results.json")]
+    all_results = []
+
+    if stats_languages:
+        languages = [lang.strip().lower() for lang in stats_languages.split(",")]
+        glob_patterns = [f"{lang}/exercises/practice/*/.aider.results.json" for lang in languages]
+    else:
+        glob_patterns = ["*/exercises/practice/*/.aider.results.json"]
+
+    for pattern in glob_patterns:
+        for fname in dirname.glob(pattern):
+            try:
+                results = json.loads(fname.read_text())
+                all_results.append(results)
+            except json.JSONDecodeError:
+                print("json.JSONDecodeError", fname)
+                continue
     return all_results
 
 
-def summarize_results(dirname):
-    all_results = load_results(dirname)
+def summarize_results(dirname, stats_languages=None):
+    all_results = load_results(dirname, stats_languages)
 
     res = SimpleNamespace()
-    res.total_tests = len(list(Path(dirname).glob("*")))
+    res.total_tests = len(list(Path(dirname).glob("*/exercises/practice/*")))
 
     try:
-        tries = max(len(results["tests_outcomes"]) for results in all_results if results)
+        tries = max(len(results.get("tests_outcomes", [])) for results in all_results if results)
     except ValueError:
         tries = 0
 
@@ -753,10 +488,15 @@ def summarize_results(dirname):
     res.test_timeouts = 0
     res.exhausted_context_windows = 0
     res.num_malformed_responses = 0
+    res.num_with_malformed_responses = 0
     res.syntax_errors = 0
     res.indentation_errors = 0
     res.lazy_comments = 0
+    res.prompt_tokens = 0
+    res.completion_tokens = 0
 
+    res.reasoning_effort = None
+    res.thinking_tokens = None
     variants = defaultdict(set)
 
     for results in all_results:
@@ -764,27 +504,37 @@ def summarize_results(dirname):
             continue
 
         res.completed_tests += 1
-        passed = results["tests_outcomes"][-1]
+        tests_outcomes = results.get("tests_outcomes", [])
+        passed = tests_outcomes and tests_outcomes[-1]
         if passed:
-            for i in range(len(results["tests_outcomes"]) - 1, tries):
+            for i in range(len(tests_outcomes) - 1, tries):
                 passed_tests[i] += 1
 
-        res.cost += results["cost"]
-        res.duration += results["duration"]
+        res.cost += results.get("cost", 0)
+        res.duration += results.get("duration", 0)
         res.test_timeouts += results.get("test_timeouts", 0)
 
         res.error_outputs += results.get("num_error_outputs", 0)
         res.user_asks += results.get("num_user_asks", 0)
         res.exhausted_context_windows += results.get("num_exhausted_context_windows", 0)
         res.num_malformed_responses += results.get("num_malformed_responses", 0)
+        if results.get("num_malformed_responses"):
+            res.num_with_malformed_responses += 1
         res.lazy_comments += results.get("lazy_comments", 0)
 
         res.syntax_errors += results.get("syntax_errors", 0)
         res.indentation_errors += results.get("indentation_errors", 0)
 
-        for key in "model edit_format commit_hash".split():
+        res.prompt_tokens += results.get("prompt_tokens", 0)
+        res.completion_tokens += results.get("completion_tokens", 0)
+
+        res.reasoning_effort = results.get("reasoning_effort")
+        res.thinking_tokens = results.get("thinking_tokens")
+
+        for key in "model edit_format commit_hash editor_model editor_edit_format".split():
             val = results.get(key)
-            variants[key].add(val)
+            if val:
+                variants[key].add(val)
 
     if not res.completed_tests:
         return
@@ -795,7 +545,26 @@ def summarize_results(dirname):
     console = Console(highlight=False)
     console.rule(title=str(dirname))
 
-    console.print(f"test-cases: {res.completed_tests}")
+    commit_hashes = variants["commit_hash"]
+    versions = get_versions(commit_hashes)
+    date = dirname.name[:10]
+
+    def show(stat, red="red"):
+        val = getattr(res, stat)
+        style = red if val else None
+        console.print(f"  {stat}: {val}", style=style)
+
+    percents = dict()
+    for i in range(tries):
+        pass_rate = 100 * passed_tests[i] / res.completed_tests
+        percents[i] = pass_rate
+        # console.print(f"{pass_rate:.1f}% correct after try {i+1}")
+        setattr(res, f"pass_rate_{i + 1}", f"{pass_rate:.1f}")
+        setattr(res, f"pass_num_{i + 1}", passed_tests[i])
+
+    print(f"- dirname: {dirname.name}")
+    style = None if res.completed_tests == res.total_tests else "red"
+    console.print(f"  test_cases: {res.completed_tests}", style=style)
     for key, val in variants.items():
         if len(val) > 1:
             style = "red"
@@ -803,40 +572,53 @@ def summarize_results(dirname):
             style = None
         val = ", ".join(map(str, val))
         setattr(res, key, val)
-        console.print(f"{key}: {val}", style=style)
+        console.print(f"  {key}: {val}", style=style)
 
-    def show(stat):
-        val = getattr(res, stat)
-        style = "red" if val else None
-        console.print(f"{stat}: {val}", style=style)
+    if res.reasoning_effort is not None:
+        print(f"  reasoning_effort: {res.reasoning_effort}")
+    if res.thinking_tokens is not None:
+        print(f"  thinking_tokens: {res.thinking_tokens}")
 
-    console.print()
+    for i in range(tries):
+        print(f"  pass_rate_{i + 1}: {percents[i]:.1f}")
+    for i in range(tries):
+        print(f"  pass_num_{i + 1}: {passed_tests[i]}")
+
+    pct_well_formed = 1.0 - res.num_with_malformed_responses / res.completed_tests
+    print(f"  percent_cases_well_formed: {pct_well_formed * 100:.1f}")
+
     show("error_outputs")
+    show("num_malformed_responses")
+    show("num_with_malformed_responses")
     show("user_asks")
     show("lazy_comments")
-    show("num_malformed_responses")
     show("syntax_errors")
     show("indentation_errors")
-    console.print()
     show("exhausted_context_windows")
+    show("prompt_tokens", red=None)
+    show("completion_tokens", red=None)
     show("test_timeouts")
+    print(f"  total_tests: {res.total_tests}")
 
-    console.print()
-    for i in range(tries):
-        pass_rate = 100 * passed_tests[i] / res.completed_tests
-        console.print(f"{pass_rate:.1f}% correct after try {i}")
-        setattr(res, f"pass_rate_{i+1}", pass_rate)
+    if variants["model"]:
+        a_model = set(variants["model"]).pop()
+        command = f"aider --model {a_model}"
+        print(f"  command: {command}")
 
-    console.print()
+    print(f"  date: {date}")
+    print("  versions:", ",".join(versions))
+
     res.avg_duration = res.duration / res.completed_tests
+    print(f"  seconds_per_case: {res.avg_duration:.1f}")
 
-    console.print(f"duration: {res.avg_duration:.1f} sec/test-case")
+    print(f"  total_cost: {res.cost:.4f}")
 
     res.avg_cost = res.cost / res.completed_tests
 
     projected_cost = res.avg_cost * res.total_tests
 
-    console.print(
+    print()
+    print(
         f"costs: ${res.avg_cost:.4f}/test-case, ${res.cost:.2f} total,"
         f" ${projected_cost:.2f} projected"
     )
@@ -845,6 +627,23 @@ def summarize_results(dirname):
 
     # print(json.dumps(vars(res), indent=4, sort_keys=True))
     return res
+
+
+def get_versions(commit_hashes):
+    versions = set()
+    for hsh in commit_hashes:
+        if not hsh:
+            continue
+        hsh = hsh.split("-")[0]
+        try:
+            version = subprocess.check_output(
+                ["git", "show", f"{hsh}:aider/__init__.py"], universal_newlines=True
+            )
+            version = re.search(r'__version__ = "(.*)"', version).group(1)
+            versions.add(version)
+        except subprocess.CalledProcessError:
+            pass
+    return versions
 
 
 def get_replayed_content(replay_dname, test_dname):
@@ -864,7 +663,20 @@ def get_replayed_content(replay_dname, test_dname):
     return "".join(res)
 
 
-def run_test(
+def run_test(original_dname, testdir, *args, **kwargs):
+    try:
+        return run_test_real(original_dname, testdir, *args, **kwargs)
+    except Exception:
+        print("=" * 40)
+        print("Test failed")
+        traceback.print_exc()
+
+        testdir = Path(testdir)
+        results_fname = testdir / ".aider.results.json"
+        results_fname.write_text(json.dumps(dict(exception=traceback.format_exc())))
+
+
+def run_test_real(
     original_dname,
     testdir,
     model_name,
@@ -875,7 +687,13 @@ def run_test(
     verbose,
     commit_hash,
     replay,
-    max_apply_update_errors,
+    editor_model,
+    editor_edit_format,
+    num_ctx=None,
+    sleep=0,
+    reasoning_effort: Optional[str] = None,
+    thinking_tokens: Optional[int] = None,
+    read_model_settings=None,
 ):
     if not os.path.isdir(testdir):
         print("Not a dir:", testdir)
@@ -889,25 +707,67 @@ def run_test(
     if results_fname.exists():
         try:
             res = json.loads(results_fname.read_text())
+            # if res.get("test_timeouts", 0) > 0:
+            #    print(f"{results_fname} test timeouts, redoing...")
+            # else:
             return res
         except JSONDecodeError:
-            print(f"{results_fname} failed to parse, skipping")
-            return
+            print(f"{results_fname} failed to parse, redoing...")
 
+    # Read solution and test files from config
     fnames = []
-    for fname in testdir.glob("*"):
-        if (
-            "test" not in fname.name
-            and fname.is_file()
-            and fname.name[0] != "."
-            and fname.suffix == ".py"
-        ):
-            fnames.append(fname)
+    config_file = testdir / ".meta/config.json"
+    if not config_file.exists():
+        raise ValueError(f"No config file found: {config_file}")
 
+    with open(config_file) as f:
+        config = json.loads(f.read())
+
+    # Get file sets from config
+    test_files = config.get("files", {}).get("test", [])
+    example_files = config.get("files", {}).get("example", [])
+    solution_files = set(config.get("files", {}).get("solution", []))
+
+    # Forcibly ignore certain files not covered by test_files and example_files
+    ignore_files = set(
+        [
+            "CMakeLists.txt",
+            "Cargo.toml",
+        ]
+    )
+
+    # Add all files under .meta and .docs directories
+    ignore_files.update(str(p.relative_to(testdir)) for p in testdir.glob(".meta/**/*"))
+    ignore_files.update(str(p.relative_to(testdir)) for p in testdir.glob(".docs/**/*"))
+
+    # Also ignore test & example files
+    ignore_files.update(test_files)
+    ignore_files.update(example_files)
+
+    # Remove any ignore files from the solution set that LLM will edit
+    solution_files.difference_update(ignore_files)
+
+    # Copy all solution files
+    for file_path in solution_files:
+        src = testdir / Path(file_path)
+        if src.exists():
+            fnames.append(src)
             # restore the original file, in case we interrupted a prev run
-            # after it had saved changes
-            original_fname = original_dname / testdir.name / fname.name
-            shutil.copy(original_fname, fname)
+            # Find the original file in the language-specific practice dir
+            lang_part = str(testdir).split("/exercises/practice/")[0]
+            original_fname = (
+                original_dname
+                / Path(lang_part).name
+                / "exercises"
+                / "practice"
+                / testdir.name
+                / file_path
+            )
+            if original_fname.exists():
+                os.makedirs(src.parent, exist_ok=True)
+                shutil.copy(original_fname, src)
+        else:
+            print(f"Warning: Solution file not found: {src}")
 
     file_list = " ".join(fname.name for fname in fnames)
 
@@ -924,27 +784,34 @@ def run_test(
     instructions += prompts.instructions_addendum.format(file_list=file_list)
 
     io = InputOutput(
-        pretty=True,
-        yes=False,
+        pretty=False,
+        yes=True,
         chat_history_file=history_fname,
     )
 
-    if "OPENAI_API_BASE" in os.environ and "openrouter.ai" in os.environ["OPENAI_API_BASE"]:
-        client = openai.OpenAI(
-            api_key=os.environ["OPENAI_API_KEY"],
-            base_url=os.environ.get("OPENAI_API_BASE"),
-            default_headers={
-                "HTTP-Referer": "http://aider.chat",
-                "X-Title": "Aider",
-            },
-        )
-    else:
-        client = openai.OpenAI(
-            api_key=os.environ["OPENAI_API_KEY"],
-            base_url=os.environ.get("OPENAI_API_BASE", "https://api.openai.com/v1"),
-        )
+    # weak_model_name = model_name
+    weak_model_name = None
 
-    main_model = models.Model.create(model_name, client)
+    main_model = models.Model(
+        model_name,
+        weak_model=weak_model_name,
+        editor_model=editor_model,
+        editor_edit_format=editor_edit_format,
+        verbose=verbose,
+    )
+
+    if reasoning_effort is not None:
+        main_model.set_reasoning_effort(reasoning_effort)
+
+    if thinking_tokens is not None:
+        main_model.set_thinking_tokens(thinking_tokens)
+
+    dump(main_model.max_chat_history_tokens)
+
+    if num_ctx:
+        if not main_model.extra_params:
+            main_model.extra_params = {}
+        main_model.extra_params["num_ctx"] = num_ctx
     edit_format = edit_format or main_model.edit_format
 
     dump(main_model)
@@ -956,14 +823,19 @@ def run_test(
         main_model,
         edit_format,
         io,
-        client=client,
         fnames=fnames,
         use_git=False,
         stream=False,
-        pretty=False,
         verbose=verbose,
+        # auto_lint=False,  # disabled for code-in-json experiments
+        cache_prompts=True,
+        suggest_shell_commands=False,
+        ignore_mentions=ignore_files,
     )
-    coder.max_apply_update_errors = max_apply_update_errors
+    dump(coder.ignore_mentions)
+
+    coder.show_announcements()
+    coder.get_file_mentions = lambda x: set()  # No loading of any other files
 
     timeouts = 0
 
@@ -975,6 +847,7 @@ def run_test(
     test_outcomes = []
     for i in range(tries):
         start = time.time()
+
         if no_aider:
             pass
         elif replay:
@@ -987,7 +860,8 @@ def run_test(
 
             coder.apply_updates()
         else:
-            response = coder.run(with_message=instructions)
+            response = coder.run(with_message=instructions, preproc=False)
+
         dur += time.time() - start
 
         if not no_aider:
@@ -1004,8 +878,11 @@ def run_test(
             break
 
         try:
-            errors = run_unit_tests(testdir, history_fname)
+            errors = run_unit_tests(original_dname, testdir, history_fname, test_files)
         except subprocess.TimeoutExpired:
+            # try:
+            #    errors = run_unit_tests(original_dname, testdir, history_fname, test_files)
+            # except subprocess.TimeoutExpired:
             errors = "Tests timed out!"
             timeouts += 1
 
@@ -1024,10 +901,43 @@ def run_test(
         indentation_errors += sum(1 for line in errors if line.startswith("IndentationError"))
 
         print(errors[-1])
-        errors = errors[:50]
         errors = "\n".join(errors)
         instructions = errors
         instructions += prompts.test_failures.format(file_list=file_list)
+
+    # Clean up build directories after all attempts
+    # Rust target/debug
+    target_dir = testdir / "target" / "debug"
+    if target_dir.exists():
+        try:
+            shutil.rmtree(target_dir)
+            if verbose:
+                print(f"Cleaned up Rust target/debug directory: {target_dir}")
+        except (OSError, shutil.Error, PermissionError) as e:
+            if verbose:
+                print(f"Failed to clean up Rust target/debug directory: {e}")
+
+    # Java build directories
+    java_build_dir = testdir / "build"
+    if java_build_dir.exists():
+        try:
+            shutil.rmtree(java_build_dir)
+            if verbose:
+                print(f"Cleaned up Java build directory: {java_build_dir}")
+        except (OSError, shutil.Error, PermissionError) as e:
+            if verbose:
+                print(f"Failed to clean up Java build directory: {e}")
+
+    # Node.js node_modules directories
+    node_modules_dir = testdir / "node_modules"
+    if node_modules_dir.exists():
+        try:
+            shutil.rmtree(node_modules_dir)
+            if verbose:
+                print(f"Cleaned up Node.js node_modules directory: {node_modules_dir}")
+        except (OSError, shutil.Error, PermissionError) as e:
+            if verbose:
+                print(f"Failed to clean up Node.js node_modules directory: {e}")
 
     results = dict(
         testdir=str(testdir),
@@ -1046,6 +956,10 @@ def run_test(
         syntax_errors=syntax_errors,
         indentation_errors=indentation_errors,
         lazy_comments=lazy_comments,  # Add the count of pattern matches to the results
+        reasoning_effort=reasoning_effort,
+        prompt_tokens=coder.total_tokens_sent,
+        completion_tokens=coder.total_tokens_received,
+        thinking_tokens=thinking_tokens,
         chat_hashes=list(
             zip(
                 coder.chat_completion_call_hashes,
@@ -1053,6 +967,10 @@ def run_test(
             )
         ),
     )
+
+    if edit_format == "architect":
+        results["editor_model"] = main_model.editor_model.name if main_model.editor_model else None
+        results["editor_edit_format"] = main_model.editor_edit_format
     dump(results)
 
     results_fname.write_text(json.dumps(results, indent=4))
@@ -1060,22 +978,51 @@ def run_test(
     return results
 
 
-def run_unit_tests(testdir, history_fname):
-    command = [
-        "python",
-        "-m",
-        "unittest",
-        "discover",
-        "-s",
-        str(testdir),
-        "-t",
-        str(testdir),
-        "-p",
-        "*_test.py",
-    ]
-    print(" ".join(command))
+def run_unit_tests(original_dname, testdir, history_fname, test_files):
+    timeout = 60 * 3
 
-    timeout = 60
+    # Map of file extensions to test commands
+    TEST_COMMANDS = {
+        ".py": ["pytest"],
+        ".rs": ["cargo", "test", "--", "--include-ignored"],
+        ".go": ["go", "test", "./..."],
+        ".js": ["/aider/benchmark/npm-test.sh"],
+        ".cpp": ["/aider/benchmark/cpp-test.sh"],
+        ".java": ["./gradlew", "test"],
+    }
+
+    # Get unique file extensions from test files
+    extensions = {Path(f).suffix for f in test_files}
+
+    # Find matching test command
+    command = None
+    for ext in extensions:
+        if ext in TEST_COMMANDS:
+            command = TEST_COMMANDS[ext]
+            break
+
+    if not command:
+        raise ValueError(f"No test command found for files with extensions: {extensions}")
+
+    # Copy test files from original directory
+    for file_path in test_files:
+        src = original_dname / Path(*testdir.parts[-4:]) / file_path
+        dst = testdir / file_path
+        if src.exists():
+            print("copying", src, dst)
+            os.makedirs(dst.parent, exist_ok=True)
+            shutil.copy(src, dst)
+
+    # Remove @Disabled annotations from Java test files
+    for file_path in test_files:
+        if file_path.endswith(".java"):
+            test_file = testdir / file_path
+            if test_file.exists():
+                content = test_file.read_text()
+                content = re.sub(r"@Disabled\([^)]*\)\s*\n", "", content)
+                test_file.write_text(content)
+
+    print(" ".join(command))
 
     result = subprocess.run(
         command,
@@ -1083,11 +1030,15 @@ def run_unit_tests(testdir, history_fname):
         stderr=subprocess.STDOUT,
         text=True,
         timeout=timeout,
+        cwd=testdir,
+        encoding="utf-8",
+        errors="replace",
     )
 
     success = result.returncode == 0
     res = result.stdout
     res = cleanup_test_output(res, testdir)
+    dump(res)
 
     with history_fname.open("a") as fh:
         fh.write(f"```\n{res}\n```")
@@ -1099,25 +1050,7 @@ def run_unit_tests(testdir, history_fname):
 
 def cleanup_test_output(output, testdir):
     # remove timing info, to avoid randomizing the response to GPT
-    res = re.sub(
-        r"^Ran \d+ tests in \d+\.\d+s$",
-        "",
-        output,
-        flags=re.MULTILINE,
-    )
-    res = re.sub(
-        r"^====*$",
-        "====",
-        res,
-        flags=re.MULTILINE,
-    )
-    res = re.sub(
-        r"^----*$",
-        "----",
-        res,
-        flags=re.MULTILINE,
-    )
-
+    res = re.sub(r"\bin \d+\.\d+s\b", "", output)
     res = res.replace(str(testdir), str(testdir.name))
     return res
 

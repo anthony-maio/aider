@@ -1,80 +1,61 @@
-import hashlib
-import json
-
-import backoff
-import httpx
-import openai
-
-# from diskcache import Cache
-from openai import APIConnectionError, InternalServerError, RateLimitError
-
-from aider.utils import is_gpt4_with_openai_base_url
 from aider.dump import dump  # noqa: F401
-
-CACHE_PATH = "~/.aider.send.cache.v1"
-CACHE = None
-# CACHE = Cache(CACHE_PATH)
+from aider.utils import format_messages
 
 
-@backoff.on_exception(
-    backoff.expo,
-    (
-        InternalServerError,
-        RateLimitError,
-        APIConnectionError,
-        httpx.ConnectError,
-    ),
-    max_tries=10,
-    on_backoff=lambda details: print(
-        f"{details.get('exception','Exception')}\nRetry in {details['wait']:.1f} seconds."
-    ),
-)
-def send_with_retries(client, model_name, messages, functions, stream):
-    if not client:
-        raise ValueError("No openai client provided")
+def sanity_check_messages(messages):
+    """Check if messages alternate between user and assistant roles.
+    System messages can be interspersed anywhere.
+    Also verifies the last non-system message is from the user.
+    Returns True if valid, False otherwise."""
+    last_role = None
+    last_non_system_role = None
 
-    kwargs = dict(
-        model=model_name,
-        messages=messages,
-        temperature=0,
-        stream=stream,
-    )
-    if functions is not None:
-        kwargs["functions"] = functions
+    for msg in messages:
+        role = msg.get("role")
+        if role == "system":
+            continue
+
+        if last_role and role == last_role:
+            turns = format_messages(messages)
+            raise ValueError("Messages don't properly alternate user/assistant:\n\n" + turns)
+
+        last_role = role
+        last_non_system_role = role
+
+    # Ensure last non-system message is from user
+    return last_non_system_role == "user"
 
 
-    # Check conditions to switch to gpt-4-vision-preview or strip out image_url messages
-    if client and is_gpt4_with_openai_base_url(model_name, client):
-        if any(isinstance(msg.get("content"), list) and any("image_url" in item for item in msg.get("content") if isinstance(item, dict)) for msg in messages):
-            kwargs['model'] = "gpt-4-vision-preview"
-            # gpt-4-vision is limited to max tokens of 4096
-            kwargs["max_tokens"] = 4096
+def ensure_alternating_roles(messages):
+    """Ensure messages alternate between 'assistant' and 'user' roles.
 
-    key = json.dumps(kwargs, sort_keys=True).encode()
+    Inserts empty messages of the opposite role when consecutive messages
+    of the same role are found.
 
-    # Generate SHA1 hash of kwargs and append it to chat_completion_call_hashes
-    hash_object = hashlib.sha1(key)
+    Args:
+        messages: List of message dictionaries with 'role' and 'content' keys.
 
-    if not stream and CACHE is not None and key in CACHE:
-        return hash_object, CACHE[key]
+    Returns:
+        List of messages with alternating roles.
+    """
+    if not messages:
+        return messages
 
-    res = client.chat.completions.create(**kwargs)
+    fixed_messages = []
+    prev_role = None
 
-    if not stream and CACHE is not None:
-        CACHE[key] = res
+    for msg in messages:
+        current_role = msg.get("role")  # Get 'role', None if missing
 
-    return hash_object, res
+        # If current role same as previous, insert empty message
+        # of the opposite role
+        if current_role == prev_role:
+            if current_role == "user":
+                fixed_messages.append({"role": "assistant", "content": ""})
+            else:
+                fixed_messages.append({"role": "user", "content": ""})
 
+        fixed_messages.append(msg)
+        prev_role = current_role
 
-def simple_send_with_retries(client, model_name, messages):
-    try:
-        _hash, response = send_with_retries(
-            client=client,
-            model_name=model_name,
-            messages=messages,
-            functions=None,
-            stream=False,
-        )
-        return response.choices[0].message.content
-    except (AttributeError, openai.BadRequestError):
-        return
+    return fixed_messages
